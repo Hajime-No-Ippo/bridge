@@ -119,6 +119,19 @@ export class OpencodeHttpError extends Error {
   get isQuestionGone(): boolean {
     return this.status === 404;
   }
+
+  /**
+   * The session's runner is mid-run and refused another writer.
+   *
+   * opencode answers 409 `Session is busy: <id>` here. Only the operating
+   * routes — shell, revert, unrevert, deleteMessage — reject this way; the
+   * prompt path instead QUEUES behind the busy runner, which is how a wedged
+   * run turns every later prompt into a silent hang rather than an error. The
+   * bridge's stuck-turn watchdog exists for exactly that case (see src/bot.ts).
+   */
+  get isBusy(): boolean {
+    return this.status === 409 && /session is busy/i.test(this.body);
+  }
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {

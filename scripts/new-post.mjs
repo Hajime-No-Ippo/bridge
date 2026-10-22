@@ -20,8 +20,8 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const POSTS_DIR = resolve(__dirname, "..", "src", "posts")
-const REPO_ROOT = resolve(__dirname, "..", "..", "..")
+const POSTS_DIR = resolve(__dirname, "..", "..", "My_Website", "research-eric", "research-eric", "src", "posts")
+const REPO_ROOT = resolve(__dirname, "..", "..", "My_Website", "research-eric", "research-eric")
 
 function parseArgs(argv) {
   const args = { dryRun: false }

@@ -49,6 +49,12 @@ export const config = {
   // says so. Generous: a cold model can take a while to emit its first part,
   // and a false alarm is worse than a slightly late one.
   silenceWarnMs: Number(env('SILENCE_WARN_MS', '20000')),
+  // A turn accepted but STILL busy with no produced work for this long gets
+  // force-aborted. This is the backstop for a wedged run: prompt_async returns
+  // 204 even when a stuck run holds the session, and a real turn streams a
+  // part almost always within a window this long — so only a run that is never
+  // going to finish reaches it. 0 disables the watchdog entirely.
+  stuckAbortMs: Number(env('STUCK_ABORT_MS', String(5 * 60 * 1000))),
   // A permission or question BLOCKS the turn until it is answered, and nothing
   // on the opencode side ever expires one. Without a ceiling here, a prompt
   // nobody tapped wedges the session for as long as the bridge stays up — which

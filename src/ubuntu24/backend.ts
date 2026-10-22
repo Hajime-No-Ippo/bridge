@@ -24,11 +24,14 @@ import {
   cdpPageCall,
   cdpPageJs,
   cdpResolveTarget,
+  cdpWaitForNetworkIdle,
+  cdpWaitForSelector,
   type BrowserTarget,
   type PageAction,
+  type WaitResult,
 } from './browser_cdp';
 
-export type { BrowserTarget, PageAction };
+export type { BrowserTarget, PageAction, WaitResult };
 
 export type Backend = 'cdp' | 'cua';
 
@@ -73,6 +76,80 @@ export async function pageCall(
 export async function pageJs(target: BrowserTarget, javascript: string): Promise<string> {
   if (browserBackend() === 'cdp') return cdpPageJs(target, javascript);
   return cua.pageJs(target as cua.BrowserTarget, javascript);
+}
+
+/** How often the macOS fallback re-asks. Only used where CDP events are unavailable. */
+const CUA_POLL_MS = 250;
+
+/**
+ * Wait until `selector` exists — the portable replacement for a fixed sleep.
+ *
+ * The two backends reach it differently, and the difference is worth stating
+ * rather than hiding. CDP subscribes: a MutationObserver in the page resolves
+ * at the instant the node appears, one round trip, no interval. cua-driver
+ * cannot subscribe to anything — it is a one-shot CLI — so it polls every
+ * 250ms.
+ *
+ * The polling version is still strictly better than what it replaces. A blind
+ * sleep pays its full cost every time and can still be too short; a poll
+ * returns within 250ms of readiness and reports honestly when it times out.
+ */
+export async function waitForSelector(
+  target: BrowserTarget,
+  selector: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<WaitResult> {
+  if (browserBackend() === 'cdp') return cdpWaitForSelector(target, selector, opts);
+
+  const js = `!!document.querySelector(${JSON.stringify(selector)})`;
+  return pollUntil(
+    () => cua.pageJs(target as cua.BrowserTarget, js).toLowerCase().includes('true'),
+    { timeoutMs: opts.timeoutMs ?? 15_000 },
+  );
+}
+
+/**
+ * Re-ask `probe` until it answers true or the ceiling passes.
+ *
+ * Split out because it is the only part of the fallback with logic worth
+ * testing — the probe itself needs a browser, this does not.
+ *
+ * A probe that THROWS is treated as "not yet", not as failure. Mid-navigation
+ * a page will refuse to evaluate at all, and that is the ordinary case while
+ * waiting for a page to load, not an error worth aborting on.
+ */
+export async function pollUntil(
+  probe: () => boolean,
+  opts: { timeoutMs: number; intervalMs?: number },
+): Promise<WaitResult> {
+  const interval = opts.intervalMs ?? CUA_POLL_MS;
+  const started = Date.now();
+  for (;;) {
+    try {
+      if (probe()) return { ok: true, waitedMs: Date.now() - started };
+    } catch {
+      // still loading — the ceiling below is what bounds this
+    }
+    if (Date.now() - started >= opts.timeoutMs) return { ok: false, waitedMs: Date.now() - started };
+    await Bun.sleep(interval);
+  }
+}
+
+/**
+ * Wait until the page stops making requests.
+ *
+ * CDP only, and deliberately not faked on macOS. cua-driver exposes no network
+ * visibility at all, so a fallback here could only be another sleep — which is
+ * the exact thing this function exists to remove. `ok: false` with no time
+ * spent means "this backend cannot answer", and callers should treat it as
+ * "proceed" rather than "the page never settled".
+ */
+export async function waitForNetworkIdle(
+  target: BrowserTarget,
+  opts: { idleMs?: number; timeoutMs?: number } = {},
+): Promise<WaitResult> {
+  if (browserBackend() === 'cdp') return cdpWaitForNetworkIdle(target, opts);
+  return { ok: false, waitedMs: 0 };
 }
 
 /*

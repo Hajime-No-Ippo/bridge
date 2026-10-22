@@ -35,7 +35,7 @@ export function renderTool(part: any): string | null {
   // firing commands blind from the phone.
   const body =
     state.status === 'completed' ? String(state.output ?? '') :
-    state.status === 'error' ? String(state.error ?? '') : '';
+      state.status === 'error' ? String(state.error ?? '') : '';
   if (!body.trim()) return head;
 
   const clipped = body.length > TOOL_OUTPUT_LIMIT

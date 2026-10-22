@@ -4,7 +4,15 @@ import { classifyReaction, FALLBACK_EMOJI } from './classify';
 import { activity, log } from './log';
 import { fetchAttachment } from './attachments';
 import { OpencodeHttpError, opencode, type PromptPart } from './opencode';
-import { pendingPermissions, pendingQuestions, supersedeQuestions, type Relay } from './relay';
+import {
+  pendingPermissions,
+  pendingQuestions,
+  sessionBusy,
+  sessionHasOpenTool,
+  sessionWorkAt,
+  supersedeQuestions,
+  type Relay,
+} from './relay';
 import { registerRename } from './rename';
 import { registerModel } from './model';
 import { registerNew } from './new_session';
@@ -16,7 +24,17 @@ import { createPost, parsePostCommand } from './tools/post_new_blogs';
 const denyList = parseDeny(config.attachmentDeny);
 
 // Tracks chats that are mid- /post flow — awaiting blog content.
-const pendingPosts = new Map<number, { title: string; summary?: string }>();
+const pendingPosts = new Map<number, { title?: string; summary?: string }>();
+
+// Per-session force-abort timers armed by submitTurn. Replaced on the next
+// submit to the same session (one live watchdog per session); a timer that
+// fires against a session which has since gone idle is a no-op, so stale
+// entries for abandoned sessions are harmless.
+const stuckTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+// When each session was last force-aborted by the stuck-turn watchdog, so a
+// doomed run cannot thrash the server in a user-resend loop.
+const lastStuckAbortAt = new Map<string, number>();
 
 // Single source of truth for the command list — /start and /help both send it,
 // so the two can never drift apart.
@@ -151,7 +169,7 @@ export function createBot(): Bot {
 
   // /post — enter blog-posting flow: /post [Title]
   bot.command('post', async ctx => {
-    const title = (ctx.message.text ?? '')
+    const title = (ctx.message?.text ?? '')
       .replace(/^\/post\s*/i, '')
       .trim();
 
@@ -286,6 +304,11 @@ export function createBot(): Bot {
       await opencode.showToast(`telegram: ${opts.label.slice(0, 40)}`, 'info');
 
       const before = activity.working;
+      // Per-session evidence baseline for the stuck-turn watchdog: promptAsync
+      // returns 204 even when a previous wedged run holds the session (the new
+      // prompt silently queues behind a run that never finishes), so "the call
+      // returned" is not proof the turn is running.
+      const workBaseline = sessionWorkAt(session.id);
       await opencode.promptAsync(session.id, parts);
       log.info('prompt', `submitted (${opts.label}) to ${session.id}`);
 
@@ -302,6 +325,24 @@ export function createBot(): Bot {
           .catch((err: Error) => log.error('silence', 'warn failed:', err.message));
       }, config.silenceWarnMs);
 
+      // Force-abort backstop. The silence warning above only reads global
+      // activity.working, which busy/retry status flips from a failing provider
+      // can satisfy — so a wedged run could keep the session busy forever with
+      // the user none the wiser. This compares the SESSION's own last-work
+      // timestamp against the baseline captured before submit, and aborts once
+      // a stuck session sits busy with no produced work for stuckAbortMs.
+      if (config.stuckAbortMs > 0) {
+        const prev = stuckTimers.get(session.id);
+        if (prev) clearTimeout(prev);
+        stuckTimers.set(
+          session.id,
+          setTimeout(() => {
+            stuckTimers.delete(session.id);
+            void recoverStuckTurn(ctx, session.id, workBaseline);
+          }, config.stuckAbortMs),
+        );
+      }
+
       await ctx.react(FALLBACK_EMOJI).catch(() => { });
       if (emojiPromise) {
         const emoji = await emojiPromise;
@@ -309,8 +350,74 @@ export function createBot(): Bot {
       }
     } catch (err) {
       log.error('prompt', 'turn failed:', (err as Error).message);
+      if (err instanceof OpencodeHttpError && err.isBusy) {
+        await ctx.reply(
+          '🗂 This session is already running a turn, so the prompt could not ' +
+          'get in.\nSend <code>/stop</code> to abort it, or <code>/new</code> ' +
+          'for a fresh session. Your prompt can be sent again once the session is clear.',
+          { parse_mode: 'HTML' },
+        );
+        return;
+      }
       await ctx.reply(`Could not reach opencode: ${(err as Error).message}`);
     }
+  }
+
+  /**
+   * Abort a turn that was accepted but has produced no work for stuckAbortMs.
+   *
+   * Guarded so it fires only on the exact failure it exists for: a run that is
+   * STILL busy yet has not advanced since the submit that armed it. Anything
+   * making real progress (work timestamp moved), a live tool (a long `!cmd`),
+   * and anything no longer busy (already ended) are left alone. Aborting is the
+   * only way to recover: the server's runner is in-memory and an interrupt is
+   * what forces it back to Idle and lets the next prompt actually run.
+   */
+  async function recoverStuckTurn(ctx: any, sessionID: string, baseline: number | undefined): Promise<void> {
+    // A run that ended while the timer was pending is not stuck.
+    if (!sessionBusy(sessionID)) return;
+    // A live tool is legitimately quiet for minutes out of the agent's hands —
+    // never auto-abort user-initiated executions.
+    if (sessionHasOpenTool(sessionID)) return;
+
+    const work = sessionWorkAt(sessionID);
+    if (work !== undefined) {
+      // Any work at all counts as progress when we had no baseline yet; on a
+      // real baseline, only a strictly-newer timestamp means the run moved.
+      if (baseline === undefined || work > baseline) return;
+    }
+
+    // Dedupe: a model that is simply broken will re-wedge on resend. Do not
+    // hammer it with an abort every stuckAbortMs.
+    const last = lastStuckAbortAt.get(sessionID);
+    if (last && Date.now() - last < 2 * 60 * 1000) return;
+    lastStuckAbortAt.set(sessionID, Date.now());
+
+    log.warn('stuck', `force-aborting ${sessionID} — still busy ${config.stuckAbortMs}ms with no work`);
+    try {
+      await opencode.abort(sessionID);
+    } catch (err) {
+      log.error('stuck', 'abort failed:', (err as Error).message);
+      await ctx
+        .reply(
+          `⚠️ <b>Turn looks stuck</b>\nSession: <code>${sessionID}</code>\n` +
+          'It was accepted but produced nothing for a while, and the bridge ' +
+          'could not interrupt it. Let it settle, then send <code>/stop</code> ' +
+          'or start fresh with <code>/new</code>.',
+          { parse_mode: 'HTML' },
+        )
+        .catch(() => { });
+      return;
+    }
+    await ctx
+      .reply(
+        `⚠️ <b>Turn was stuck — force-aborted</b>\nSession: <code>${sessionID}</code>\n` +
+        'It was accepted but produced nothing for a while, so the bridge ' +
+        'interrupted it. Send your prompt again to retry, or <code>/new</code> ' +
+        'if the model itself is misbehaving.',
+        { parse_mode: 'HTML' },
+      )
+      .catch(() => { });
   }
 
   // Photos, and documents sent as files. Telegram delivers a photo as an array
@@ -387,6 +494,18 @@ export function createBot(): Bot {
         await opencode.runShell(session.id, command);
         await ctx.react('⚡').catch(() => { });
       } catch (err) {
+        // `!cmd` maps to /session/{id}/shell — the one operating route that
+        // answers 409 when the runner is busy. A turn already in flight is the
+        // normal reason, so say that plainly instead of dumping a conflict error.
+        if (err instanceof OpencodeHttpError && err.isBusy) {
+          await ctx.reply(
+            '🔨 This session is busy — a turn is already running, and a shell ' +
+            'command cannot start until it ends.\nWait for it to finish, send ' +
+            '<code>/stop</code> to abort it, or <code>/new</code> for a fresh session.',
+            { parse_mode: 'HTML' },
+          );
+          return;
+        }
         await ctx.reply(`Shell failed: ${(err as Error).message}`);
       }
       return;

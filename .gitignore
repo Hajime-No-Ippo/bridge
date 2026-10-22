@@ -8,3 +8,5 @@ bun.lockb
 *.log
 .DS_Store
 
+test/
+

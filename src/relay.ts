@@ -35,6 +35,56 @@ const PENDING_SWEEP_MS = 30_000;
 
 const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
 
+/**
+ * Live per-session run state, mirrored from the event stream.
+ *
+ * The server's runner state (Idle | Running | Shell) is in-memory only, and the
+ * announcement is asymmetric: `session.status` busy publishes when a run starts,
+ * and `session.status` idle + `session.idle` when it ends or is aborted.
+ * `busySessions` mirrors that so the bridge can distinguish "the prompt queued
+ * behind a wedged run that still holds this session" from "the session is idle
+ * and the hang is somewhere else entirely." Consumed by the stuck-turn watchdog
+ * in src/bot.ts.
+ */
+export const busySessions = new Set<string>();
+
+/**
+ * Last time a session produced actionable evidence that its run is advancing.
+ *
+ * `lastWorkAt` is bumped ONLY by proof of forward motion: an assistant text
+ * part (after the user-echo skip), a relayed tool part, a permission/question
+ * prompt, or the run ending. It is deliberately NOT bumped by `session.status`
+ * busy (a state flip is not work) or by the skipped user echo — so a run wedged
+ * before emitting anything leaves this stale, and the watchdog's baseline
+ * comparison in bot.ts detects it.
+ */
+const lastWorkAt = new Map<string, number>();
+
+/**
+ * Tools currently executing per session, keyed by part id.
+ *
+ * A long-running `!cmd` or agent tool can legitimately emit nothing for many
+ * minutes; auto-aborting that would kill user-initiated work. The watchdog
+ * skips any session with a live tool, and only a run that is busy but has
+ * produced neither a tool nor a text part is treated as wedged.
+ */
+const openTools = new Map<string, Map<string, { toolId: string }>>();
+
+/** Last time a session showed work, or undefined if it never has (this run). */
+export function sessionWorkAt(sessionID: string): number | undefined {
+  return lastWorkAt.get(sessionID);
+}
+
+/** True while the server reports the session's runner as busy. */
+export function sessionBusy(sessionID: string): boolean {
+  return busySessions.has(sessionID);
+}
+
+/** True while a tool (e.g. a long `!cmd`) is actually executing in the session. */
+export function sessionHasOpenTool(sessionID: string): boolean {
+  return openTools.get(sessionID)?.size ? true : false;
+}
+
 /** The role a directory plays, as named in a test case. */
 export type DirLabel = 'HOME_DIR' | 'PROJECT_DIR' | 'WRONG_DIR' | 'USER_DIR';
 
@@ -550,6 +600,25 @@ export class Relay {
         log.debug('drop', `${event.type}: our own injection echoing back`);
         return;
 
+      case 'session.status': {
+        // The runner's live announcement: busy when a run executes, idle when it
+        // ends, and `retry` between model-stream attempts — which is what a
+        // provider that keeps refusing the stream emits, and is why the silence
+        // watchdog can miscount a wedged run as working (it only watches
+        // activity.working, which this bumps via noteWorking). Here the state
+        // is exact: only busy and idle move the tracked set; retry leaves it
+        // alone because the runner is still busy between attempts.
+        const st = p.status as { type?: string } | undefined;
+        if (!p.sessionID || !st?.type) return;
+        if (st.type === 'busy') {
+          busySessions.add(p.sessionID);
+        } else if (st.type === 'idle') {
+          busySessions.delete(p.sessionID);
+          lastWorkAt.set(p.sessionID, Date.now());
+        }
+        return;
+      }
+
       case 'message.part.updated': {
         const part = p.part;
         if (!part || !p.sessionID) {
@@ -568,10 +637,37 @@ export class Relay {
           }
           if (!s.parts.has(part.id)) s.order.push(part.id);
           s.parts.set(part.id, part.text);
+          // The skip above means this part is genuinely the assistant's output —
+          // the run is advancing, so the stuck-turn watchdog's baseline must move.
+          lastWorkAt.set(p.sessionID, Date.now());
           await this.relayImages(part.text);
           this.schedule(p.sessionID);
         } else if (part.type === 'tool') {
           log.debug('relay', 'tool part:', part.tool, part.state?.status ?? '');
+          // Track the tool's lifecycle so the watchdog can tell a long-running
+          // execution apart from a run that never started doing anything.
+          // Keyed by part id so concurrent tools do not clear each other.
+          const toolKey = part.id ?? part.callID;
+          const status = part.state?.status;
+          if (status === 'pending' || status === 'running') {
+            let tools = openTools.get(p.sessionID);
+            if (!tools) {
+              tools = new Map();
+              openTools.set(p.sessionID, tools);
+            }
+            tools.set(toolKey, { toolId: part.tool });
+          } else if (
+            status === 'completed' ||
+            status === 'error' ||
+            status === 'cancelled' ||
+            status === 'failed'
+          ) {
+            const tools = openTools.get(p.sessionID);
+            if (tools) {
+              tools.delete(toolKey);
+              if (tools.size === 0) openTools.delete(p.sessionID);
+            }
+          }
           const line = renderTool(part);
           if (line === null) {
             log.debug('drop', `tool ${part.tool}: renderTool returned null`);
@@ -580,6 +676,7 @@ export class Relay {
           const s = this.state(p.sessionID);
           if (!s.parts.has(part.id)) s.order.push(part.id);
           s.parts.set(part.id, line);
+          lastWorkAt.set(p.sessionID, Date.now());
           // Scan the invocation as well as the result: `cua-driver call
           // screenshot --screenshot-out-file <path>` prints only a one-line
           // summary, so the path exists nowhere but the command itself.
@@ -592,6 +689,11 @@ export class Relay {
             );
           }
           this.schedule(p.sessionID);
+        } else {
+          // reasoning / step-start / unrenderable deltas relay nothing but prove
+          // the run is alive — a model still working must never look like a
+          // wedge to the stuck-turn watchdog.
+          lastWorkAt.set(p.sessionID, Date.now());
         }
         return;
       }
@@ -599,6 +701,8 @@ export class Relay {
       case 'session.idle': {
         const sessionID = p.sessionID;
         if (!sessionID) return;
+        busySessions.delete(sessionID);
+        lastWorkAt.set(sessionID, Date.now());
         const s = this.turns.get(sessionID);
         if (s?.timer) clearTimeout(s.timer);
         if (s) s.timer = undefined;
@@ -615,6 +719,10 @@ export class Relay {
         const hint = explainAttachmentRejection(String(msg));
         await this.send(`⚠️ <b>Session error</b>\n${msg}${hint ? `\n\n${hint}` : ''}`);
         if (p.sessionID) {
+          // The run is over (failed) — the stuck-turn watchdog must not treat a
+          // dead session as busy-and-advancing, nor abort it again.
+          busySessions.delete(p.sessionID);
+          lastWorkAt.set(p.sessionID, Date.now());
           this.finish(p.sessionID);
           // Nothing can answer a block on a turn that just died, and its
           // buttons would otherwise sit in the chat looking actionable.
@@ -648,6 +756,9 @@ export class Relay {
           nudgedAt: Date.now(),
         };
         pendingPermissions.set(token, entry);
+        // A block is the run advancing to awaiting the user — the watchdog must
+        // not read "busy + quiet" as wedged while a permission holds the turn.
+        if (p.sessionID) lastWorkAt.set(p.sessionID, Date.now());
         const keyboard = permissionKeyboard(token);
         // Recorded before the send resolves so a press that arrives while the
         // API call is still in flight already finds the entry.
@@ -675,6 +786,7 @@ export class Relay {
         };
         pendingQuestions.set(qToken, qEntry);
         log.info('relay', 'question asked — turn is blocked until answered');
+        if (p.sessionID) lastWorkAt.set(p.sessionID, Date.now());
         qEntry.messageId = await this.send(
           `❓ <b>${q.header ?? 'Question'}</b>\n${q.question ?? ''}`,
           keyboard,

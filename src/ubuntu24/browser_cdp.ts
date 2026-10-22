@@ -24,6 +24,8 @@ import { cdpBase, ensureChrome } from './chrome_launch';
 /** Long enough for a slow page, short enough that a wedged tab still reports. */
 const CALL_TIMEOUT_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 5_000;
+/** Default ceiling for a readiness wait. Always a ceiling, never a duration. */
+const DEFAULT_WAIT_MS = 15_000;
 
 /**
  * A driveable tab.
@@ -70,6 +72,8 @@ async function listPages(): Promise<CdpTarget[]> {
 }
 
 type Send = (method: string, params?: Record<string, unknown>) => Promise<any>;
+/** Subscribe to a CDP event. Events carry no `id`; only replies do. */
+type On = (method: string, handler: (params: any) => void) => void;
 
 /**
  * Open a socket, run one exchange, close it.
@@ -79,8 +83,9 @@ type Send = (method: string, params?: Record<string, unknown>) => Promise<any>;
  * calls. On loopback the handshake is a few milliseconds, which is nothing
  * against page-load times measured in seconds.
  */
-async function withSocket<T>(wsUrl: string, fn: (send: Send) => Promise<T>): Promise<T> {
+async function withSocket<T>(wsUrl: string, fn: (send: Send, on: On) => Promise<T>): Promise<T> {
   const ws = new WebSocket(wsUrl);
+  const listeners = new Map<string, Array<(params: any) => void>>();
   const pending = new Map<number, {
     resolve: (v: any) => void;
     reject: (e: Error) => void;
@@ -108,8 +113,14 @@ async function withSocket<T>(wsUrl: string, fn: (send: Send) => Promise<T>): Pro
   ws.onmessage = ev => {
     let msg: any;
     try { msg = JSON.parse(String(ev.data)); } catch { return; }
-    // CDP events carry no `id`; only replies do. Everything else is noise here.
-    if (typeof msg?.id !== 'number') return;
+    // CDP events carry no `id`; only replies do. Events are how the
+    // subscribe-instead-of-poll waits below learn that anything happened.
+    if (typeof msg?.id !== 'number') {
+      for (const handler of listeners.get(msg?.method) ?? []) {
+        try { handler(msg.params ?? {}); } catch { /* a bad handler must not kill the socket */ }
+      }
+      return;
+    }
     const p = pending.get(msg.id);
     if (!p) return;
     pending.delete(msg.id);
@@ -132,8 +143,12 @@ async function withSocket<T>(wsUrl: string, fn: (send: Send) => Promise<T>): Pro
       ws.send(JSON.stringify({ id, method, params }));
     });
 
+  const on: On = (method, handler) => {
+    listeners.set(method, [...(listeners.get(method) ?? []), handler]);
+  };
+
   try {
-    return await fn(send);
+    return await fn(send, on);
   } finally {
     ws.onclose = null;   // the close below is ours, and must not reject anything
     failAll(new Error('CDP socket closed'));
@@ -260,4 +275,113 @@ export async function cdpPageJs(target: BrowserTarget, javascript: string): Prom
   const value = await evaluate(target, javascript);
   if (value === undefined || value === null) return '';
   return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+export interface WaitResult {
+  /** Did the thing being waited for actually happen before the ceiling? */
+  ok: boolean;
+  waitedMs: number;
+}
+
+/**
+ * Block until `selector` exists, and no longer.
+ *
+ * This replaces the shape it was written for: a fixed `sleep(7000)` before
+ * scraping. A blind sleep is wrong in both directions at once — it burns the
+ * full 7s on a page that was ready in 800ms, and still loses the race on a slow
+ * one, because the number has to be guessed before the page is seen.
+ *
+ * The wait happens INSIDE the page, not here. A MutationObserver resolves a
+ * promise the moment the node appears and `awaitPromise` hands it back over the
+ * same call — so this is one round trip that returns at the instant of
+ * readiness, rather than N polls that return up to one interval late. There is
+ * no polling interval to tune because there is no polling.
+ *
+ * `selector` may be a comma-separated list; whichever matches first wins. That
+ * is how a caller waits for "loaded OR blocked" in one shot instead of waiting
+ * out the full ceiling to discover it was logged out.
+ */
+export async function cdpWaitForSelector(
+  target: BrowserTarget,
+  selector: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<WaitResult> {
+  // The in-page timer must fire before the socket gives up, or the caller sees
+  // a transport error instead of a clean "not ready".
+  const budget = Math.max(0, Math.min(opts.timeoutMs ?? DEFAULT_WAIT_MS, CALL_TIMEOUT_MS - 2_000));
+  const js = `new Promise(resolve => {
+    const started = Date.now();
+    const sel = ${jsonArg(selector)};
+    const finish = ok => resolve({ ok, waitedMs: Date.now() - started });
+    const hit = () => { try { return !!document.querySelector(sel); } catch (e) { return false; } };
+    if (hit()) return finish(true);
+    const root = document.documentElement || document.body;
+    if (!root) return finish(false);
+    let timer;
+    const obs = new MutationObserver(() => {
+      if (!hit()) return;
+      obs.disconnect(); clearTimeout(timer); finish(true);
+    });
+    timer = setTimeout(() => { obs.disconnect(); finish(false); }, ${budget});
+    obs.observe(root, { childList: true, subtree: true, attributes: true });
+  })`;
+
+  const value = await evaluate(target, js) as { ok?: boolean; waitedMs?: number } | null;
+  return { ok: !!value?.ok, waitedMs: Number(value?.waitedMs ?? 0) };
+}
+
+/**
+ * Block until the page stops making requests.
+ *
+ * Genuinely event-driven: `Network.enable` and then counting
+ * requestWillBeSent against loadingFinished/loadingFailed. Nothing is sampled,
+ * so there is no interval at which a burst of requests can hide.
+ *
+ * Use for "the page has settled" when there is no single element that means
+ * ready. Prefer `cdpWaitForSelector` when there is — waiting for the thing you
+ * actually need is always tighter than waiting for the network to go quiet.
+ *
+ * A page holding a long-poll or an SSE stream never goes idle by this
+ * definition, and will correctly burn the full ceiling. That is a real property
+ * of such pages, not a bug here.
+ */
+export async function cdpWaitForNetworkIdle(
+  target: BrowserTarget,
+  opts: { idleMs?: number; timeoutMs?: number } = {},
+): Promise<WaitResult> {
+  if (!target.wsUrl) throw new Error('CDP target has no socket URL — resolve it first');
+  const idleMs = opts.idleMs ?? 500;
+  const ceiling = Math.max(0, Math.min(opts.timeoutMs ?? DEFAULT_WAIT_MS, CALL_TIMEOUT_MS - 2_000));
+
+  return withSocket(target.wsUrl, async (send, on) => {
+    const started = Date.now();
+    let inflight = 0;
+    let settle!: (v: WaitResult) => void;
+    const done = new Promise<WaitResult>(resolve => { settle = resolve; });
+
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const armIdle = () => {
+      clearTimeout(idleTimer);
+      if (inflight > 0) return;
+      idleTimer = setTimeout(() => settle({ ok: true, waitedMs: Date.now() - started }), idleMs);
+    };
+    const oneFinished = () => { inflight = Math.max(0, inflight - 1); armIdle(); };
+
+    on('Network.requestWillBeSent', () => { inflight++; clearTimeout(idleTimer); });
+    on('Network.loadingFinished', oneFinished);
+    on('Network.loadingFailed', oneFinished);
+
+    await send('Network.enable');
+    // A page that is already quiet emits nothing, so the first arm cannot wait
+    // for an event to trigger it.
+    armIdle();
+
+    const cap = setTimeout(() => settle({ ok: false, waitedMs: Date.now() - started }), ceiling);
+    try {
+      return await done;
+    } finally {
+      clearTimeout(cap);
+      clearTimeout(idleTimer);
+    }
+  });
 }
