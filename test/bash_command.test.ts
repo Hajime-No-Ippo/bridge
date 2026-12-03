@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.TELEGRAM_ALLOWED_CHAT_IDS = '111';
 
-const { raisedDir, dirOf, DIR_OF, SYSTEM_BEHAVIOR } = await import('../src/relay.ts');
+const { raisedDir, dirOf, DIR_OF, SYSTEM_BEHAVIOR } = await import('../src/agent_behavior/dir_behavior.ts');
 
 describe('which directory a bash command was raised from', () => {
   test('each label resolves to its directory', () => {

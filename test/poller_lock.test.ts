@@ -7,7 +7,7 @@ process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.TELEGRAM_ALLOWED_CHAT_IDS = '111';
 
 const { claimPollingSlot, looksLikeBridge, pidFilePath, releasePollingSlot } =
-  await import('../src/poller_lock.ts');
+  await import('../src/agent_behavior/poller_lock.ts');
 
 const PID_FILE = join(tmpdir(), `poller-lock-test-${process.pid}.pid`);
 const TOKEN = '123:abc';

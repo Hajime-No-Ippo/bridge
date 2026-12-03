@@ -1,30 +1,27 @@
-import { Bot, InputFile } from 'grammy';
-import { config } from './config';
-import { classifyReaction, FALLBACK_EMOJI } from './classify';
-import { activity, log } from './log';
-import { fetchAttachment } from './attachments';
-import { OpencodeHttpError, opencode, type PromptPart } from './opencode';
-import {
-  pendingPermissions,
-  pendingQuestions,
-  sessionBusy,
-  sessionHasOpenTool,
-  sessionWorkAt,
-  supersedeQuestions,
-  type Relay,
-} from './relay';
-import { registerRename } from './rename';
-import { registerModel } from './model';
-import { registerNew } from './new_session';
-import { discard, takeScreenshot } from './back_slash_commands/screenshot';
-import { checkAttachment, parseDeny } from './vision';
-import { createPost, parsePostCommand } from './tools/post_new_blogs';
+import { Bot } from 'grammy';
+import { config } from './agent_config/config';
+import { classifyReaction, FALLBACK_EMOJI } from './agent_behavior/classify';
+import { activity, log } from './session_logging/log';
+import { downloadAttachment, fetchAttachment } from './input_preprocessing/attachments';
+import { pdfToImages } from './input_preprocessing/pdf_to_images';
+import { OpencodeHttpError, opencode, type PromptPart } from './opencode_config/opencode';
+import { pendingPermissions, pendingQuestions, supersedeQuestions } from './session_management/pending_interactions';
+import { sessionBusy, sessionHasOpenTool, sessionWorkAt } from './session_management/session_watchdog';
+import { registerRename } from './back_slash_commands/rename';
+import { registerModel } from './back_slash_commands/model';
+import { registerNew } from './back_slash_commands/new_session';
+import { registerWhoami } from './back_slash_commands/whoami';
+import { registerStart, registerHelp } from './back_slash_commands/help';
+import { registerStatus } from './back_slash_commands/status';
+import { registerSessions } from './back_slash_commands/sessions';
+import { registerStop } from './back_slash_commands/stop';
+import { registerScreenshot } from './back_slash_commands/screenshot';
+import { consumePendingPost, registerPost, registerQuit } from './back_slash_commands/post';
+import { checkAttachment, parseDeny } from './input_preprocessing/input_justification/vision';
+import { createPost } from './agent_tools/post_new_blogs';
 
 /** Parsed once — ATTACHMENT_DENY cannot change without a restart anyway. */
 const denyList = parseDeny(config.attachmentDeny);
-
-// Tracks chats that are mid- /post flow — awaiting blog content.
-const pendingPosts = new Map<number, { title?: string; summary?: string }>();
 
 // Per-session force-abort timers armed by submitTurn. Replaced on the next
 // submit to the same session (one live watchdog per session); a timer that
@@ -35,22 +32,6 @@ const stuckTimers = new Map<string, ReturnType<typeof setTimeout>>();
 // When each session was last force-aborted by the stuck-turn watchdog, so a
 // doomed run cannot thrash the server in a user-resend loop.
 const lastStuckAbortAt = new Map<string, number>();
-
-// Single source of truth for the command list — /start and /help both send it,
-// so the two can never drift apart.
-const HELP_TEXT =
-  '/status — server health and sessions\n' +
-  '/sessions — list recent sessions\n' +
-  '/new [title] — start a fresh session (keeps the current model)\n' +
-  '/rename <title> — rename current session\n' +
-  '/model <provider/model-id> — switch model of current session\n' +
-  '/screenshot — capture the TUI window\n' +
-  '/post [title] — create a blog post\n' +
-  '/quit — cancel blog posting\n' +
-  '/stop — abort the running session\n' +
-  '/whoami — your chat ID, what you are using\n' +
-  '/help — this list\n' +
-  '!cmd — run a shell command directly';
 
 export function createBot(): Bot {
   const bot = new Bot(config.botToken);
@@ -70,122 +51,18 @@ export function createBot(): Bot {
     await ctx.reply('Not authorised.');
   });
 
-  bot.command('whoami', async ctx => {
-    const fmt = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`);
-    const lines = [`Chat ID: ${ctx.chat.id} ✅ allowed`];
-    try {
-      const session = await opencode.pinnedSession();
-      if (session) {
-        const model = session.model
-          ? `${session.model.providerID}/${session.model.id}`
-          : 'n/a';
-        const t = session.tokens ?? {};
-        const tokens = `${fmt(t.input ?? 0)} in / ${fmt(t.output ?? 0)} out` +
-          (t.reasoning ? ` / ${fmt(t.reasoning)} reasoning` : '');
-        const cost = session.cost ? `$${session.cost.toFixed(2)}` : '$0.00';
-        lines.push(
-          `Session: ${session.title ?? session.slug ?? session.id}`,
-          `Model: ${model}`,
-          `Tokens: ${tokens}`,
-          `Cost: ${cost}`,
-        );
-      }
-    } catch {
-      lines.push('Session: unavailable');
-    }
-    await ctx.reply(lines.join('\n'));
-  });
-
-  bot.command('start', ctx =>
-    ctx.reply(
-      'Bridged to opencode. Anything you send is typed into the attached TUI and submitted.\n\n' +
-      HELP_TEXT,
-    ),
-  );
-
-  bot.command('help', ctx => ctx.reply(HELP_TEXT));
-
-  bot.command('status', async ctx => {
-    try {
-      const health = await opencode.health();
-      const sessions = await opencode.listSessions();
-      await ctx.reply(
-        `opencode: ${health.healthy ? 'healthy ✅' : 'unhealthy ⚠️'}\n` +
-        `url: ${config.opencodeUrl}\n` +
-        `sessions: ${sessions.length}`,
-      );
-    } catch (err) {
-      await ctx.reply(`Cannot reach opencode at ${config.opencodeUrl}\n${(err as Error).message}`);
-    }
-  });
-
-  bot.command('sessions', async ctx => {
-    try {
-      const sessions = await opencode.listSessions();
-      const lines = sessions.slice(0, 10).map(s => `• ${s.title ?? '(untitled)'}\n  ${s.id}`);
-      await ctx.reply(lines.join('\n') || 'No sessions.');
-    } catch (err) {
-      await ctx.reply(`Failed: ${(err as Error).message}`);
-    }
-  });
-
-  bot.command('stop', async ctx => {
-    try {
-      const session = await opencode.pinnedSession();
-      if (!session) return void (await ctx.reply('No session to abort.'));
-      await opencode.abort(session.id);
-      await ctx.reply(`Aborted ${session.title ?? session.id}`);
-    } catch (err) {
-      await ctx.reply(`Failed: ${(err as Error).message}`);
-    }
-  });
-
-  // Sent as a document, not a photo: Telegram re-encodes photos to JPEG and caps
-  // the long side at 1280px, which turns terminal text into mush. A document
-  // arrives byte-for-byte.
-  bot.command('screenshot', async ctx => {
-    let shot;
-    try {
-      shot = takeScreenshot();
-    } catch (err) {
-      return void (await ctx.reply((err as Error).message));
-    }
-    try {
-      await ctx.replyWithDocument(new InputFile(shot.path), {
-        caption: shot.scope === 'window'
-          ? '📸 opencode TUI window'
-          : '📸 full display (could not find the TUI window)',
-      });
-    } catch (err) {
-      await ctx.reply(`Could not send the screenshot: ${(err as Error).message}`);
-    } finally {
-      discard(shot.path);
-    }
-  });
-
+  registerWhoami(bot);
+  registerStart(bot);
+  registerHelp(bot);
+  registerStatus(bot);
+  registerSessions(bot);
+  registerStop(bot);
+  registerScreenshot(bot);
   registerRename(bot);
   registerModel(bot);
   registerNew(bot);
-
-  // /post — enter blog-posting flow: /post [Title]
-  bot.command('post', async ctx => {
-    const title = (ctx.message?.text ?? '')
-      .replace(/^\/post\s*/i, '')
-      .trim();
-
-    pendingPosts.set(ctx.chat.id, { title: title || undefined });
-    await ctx.reply(
-      title
-        ? `Title: "${title}"\nPlease send your blog below. Send /quit to cancel.`
-        : 'Please send your blog below. Send /quit to cancel.',
-    );
-  });
-
-  bot.command('quit', async ctx => {
-    if (pendingPosts.delete(ctx.chat.id)) {
-      await ctx.reply('Post cancelled.');
-    }
-  });
+  registerPost(bot);
+  registerQuit(bot);
 
   bot.on('callback_query:data', async ctx => {
     const [kind, ...rest] = ctx.callbackQuery.data.split('|');
@@ -420,6 +297,53 @@ export function createBot(): Bot {
       .catch(() => { });
   }
 
+  /**
+   * PDF fallback: the model cannot read PDF but does read images, so render
+   * each page to a PNG and submit those instead of refusing.
+   *
+   * Returns true when the message was handled — whether it succeeded or failed
+   * with an explanation the user can act on — false when the caller should fall
+   * back to the plain refusal.
+   */
+  async function sendPdfAsImages(ctx: any, doc: any, caption: string): Promise<boolean> {
+    const got = await downloadAttachment(ctx, {
+      fileId: doc.file_id,
+      filename: doc.file_name,
+      mime: doc.mime_type,
+      declaredSize: doc.file_size,
+    });
+    if ('error' in got) {
+      await ctx.reply(`Could not take that file — ${got.error}`);
+      return true;
+    }
+
+    const converted = await pdfToImages(got.buf);
+    if ('error' in converted) {
+      await ctx.reply(`Could not convert the PDF to images — ${converted.error}`);
+      return true;
+    }
+
+    const base = (got.filename || 'document').replace(/\.pdf$/i, '');
+    const parts: PromptPart[] = converted.pages.map((data, i) => ({
+      type: 'file',
+      mime: 'image/png',
+      filename: `${base}-p${i + 1}.png`,
+      url: `data:image/png;base64,${data.toString('base64')}`,
+    }));
+    const n = converted.pages.length;
+    const text = caption || `Look at the ${n} page${n === 1 ? '' : 's'} of the attached PDF and describe what they contain.`;
+
+    await submitTurn(
+      ctx,
+      [...parts, { type: 'text', text }],
+      {
+        classifyOn: caption || undefined,
+        label: `PDF ${got.filename} (${n} page${n === 1 ? '' : 's'}) + ${text.length} chars`,
+      },
+    );
+    return true;
+  }
+
   // Photos, and documents sent as files. Telegram delivers a photo as an array
   // of sizes smallest-first, so the last entry is the full-resolution one —
   // taking any other gives the model a thumbnail to squint at.
@@ -437,6 +361,12 @@ export function createBot(): Bot {
       denyList,
     );
     if (!check.allow) {
+      // PDF → images: when the model cannot read PDF but does read images, render
+      // the pages and send those instead of refusing. The one refusal with a
+      // working fallback — try it before telling the user no.
+      if (doc && check.modality === 'pdf' && check.accepted?.includes('image')) {
+        if (await sendPdfAsImages(ctx, doc, caption)) return;
+      }
       await ctx.reply(check.message!, { parse_mode: 'HTML' });
       return;
     }
@@ -468,9 +398,8 @@ export function createBot(): Bot {
     if (text.startsWith('/')) return;
 
     // Check if this chat is in the /post flow
-    const pending = pendingPosts.get(ctx.chat.id);
+    const pending = consumePendingPost(ctx.chat.id);
     if (pending) {
-      pendingPosts.delete(ctx.chat.id);
       const title = pending.title || text.split('\n')[0].slice(0, 80);
       await ctx.reply(`Creating post "${title}"...`);
       const result = createPost({ title, content: text });
@@ -520,14 +449,4 @@ export function createBot(): Bot {
   bot.catch(err => console.error('[bot] error:', err.message));
 
   return bot;
-}
-
-/** /send <path> — forward a local file (under $HOME) to the allowed chats. */
-export function registerSend(bot: Bot, relay: Relay) {
-  bot.command('send', async ctx => {
-    const path = ctx.match?.trim();
-    if (!path) return void (await ctx.reply('Usage: /send <path>'));
-    const ok = await relay.sendFile(path);
-    if (!ok) await ctx.reply('No such file (only paths under your home directory).');
-  });
 }

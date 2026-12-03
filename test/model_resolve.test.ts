@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.TELEGRAM_ALLOWED_CHAT_IDS = '111';
 
-const { resolveModel, ref } = await import('../src/model.ts');
+const { resolveModel, ref } = await import('../src/back_slash_commands/model.ts');
 
 // Shape and values taken from a live GET /api/model. `kimi-k3` deliberately
 // appears under two providers — that is the real ambiguity in this catalogue.

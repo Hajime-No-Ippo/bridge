@@ -3,8 +3,8 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.TELEGRAM_ALLOWED_CHAT_IDS = '111';
 
-const { registerNew } = await import('../src/new_session.ts');
-const { opencode } = await import('../src/opencode.ts');
+const { registerNew } = await import('../src/back_slash_commands/new_session.ts');
+const { opencode } = await import('../src/opencode_config/opencode.ts');
 
 type Handler = (ctx: any) => Promise<void>;
 

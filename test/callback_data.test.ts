@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.TELEGRAM_ALLOWED_CHAT_IDS = '111';
 
-const { CALLBACK_DATA_LIMIT, cb, nextToken } = await import('../src/relay.ts');
+const { CALLBACK_DATA_LIMIT, cb, nextToken } = await import('../src/agent_config/callback_tokens.ts');
 
 // Real values from the run that wedged a session: a permission id and a session
 // id together overflow Telegram's cap, and the whole sendMessage is rejected

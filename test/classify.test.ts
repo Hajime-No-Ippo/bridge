@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.TELEGRAM_ALLOWED_CHAT_IDS = '111';
 
-const { parseKind, KIND_EMOJI, FALLBACK_EMOJI } = await import('../src/classify');
+const { parseKind, KIND_EMOJI, FALLBACK_EMOJI } = await import('../src/agent_behavior/classify');
 
 describe('parseKind', () => {
   test('exact one-word replies', () => {

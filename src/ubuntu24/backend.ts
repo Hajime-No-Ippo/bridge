@@ -18,7 +18,7 @@
  * attributable to one change.
  */
 
-import * as cua from '../tools/browser_ops';
+import * as cua from '../agent_tools/browser_ops';
 import {
   cdpOpenBrowser,
   cdpPageCall,

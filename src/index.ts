@@ -1,10 +1,11 @@
-import { config } from './config';
-import { createBot, registerSend } from './bot';
-import { log, noteEvent } from './log';
-import { opencode } from './opencode';
+import { config } from './agent_config/config';
+import { createBot } from './bot';
+import { registerSend } from './back_slash_commands/send';
+import { log, noteEvent } from './session_logging/log';
+import { opencode } from './opencode_config/opencode';
 import { Relay } from './relay';
 import { sweepTempImages } from './back_slash_commands/screenshot';
-import { claimPollingSlot, releasePollingSlot } from './poller_lock';
+import { claimPollingSlot, releasePollingSlot } from './agent_behavior/poller_lock';
 
 const controller = new AbortController();
 

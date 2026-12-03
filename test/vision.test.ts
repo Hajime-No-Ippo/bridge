@@ -4,7 +4,7 @@ process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.TELEGRAM_ALLOWED_CHAT_IDS = '111';
 
 const { checkAgainstModel, explainAttachmentRejection, modalityOf, parseDeny } =
-  await import('../src/vision.ts');
+  await import('../src/input_preprocessing/input_justification/vision.ts');
 
 const NONE = new Set<string>();
 
@@ -62,6 +62,16 @@ describe('a declared false blocks', () => {
       capabilities: { attachment: false, input: { text: true, image: false, pdf: false } },
     };
     expect(checkAgainstModel(bigPickle, 'opencode/big-pickle', 'image', NONE).allow).toBe(false);
+  });
+
+  test('a pdf refusal carries modality + accepted, so the caller can fall back to images', () => {
+    // The PDF → images fallback in bot.ts keys off exactly these two fields:
+    // modality is 'pdf' and 'image' is in the accepted list.
+    const v = checkAgainstModel(DEEPSEEK_V4_PRO, 'deepseek/deepseek-v4-pro', 'pdf', NONE);
+    expect(v.allow).toBe(false);
+    expect(v.modality).toBe('pdf');
+    expect(v.accepted).toContain('image');
+    expect(v.accepted).not.toContain('pdf');
   });
 });
 

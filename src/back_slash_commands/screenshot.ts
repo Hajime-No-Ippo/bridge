@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { InputFile, type Bot } from 'grammy';
 
 /**
  * Pixel capture of the terminal window running the opencode TUI.
@@ -198,4 +199,31 @@ export function sweepTempImages(ttlMs: number): void {
     console.log('[sweep] removing stale screenshot:', path);
     discard(path);
   }
+}
+
+/**
+ * /screenshot — sent as a document, not a photo: Telegram re-encodes photos to
+ * JPEG and caps the long side at 1280px, which turns terminal text into mush.
+ * A document arrives byte-for-byte.
+ */
+export function registerScreenshot(bot: Bot): void {
+  bot.command('screenshot', async ctx => {
+    let shot;
+    try {
+      shot = takeScreenshot();
+    } catch (err) {
+      return void (await ctx.reply((err as Error).message));
+    }
+    try {
+      await ctx.replyWithDocument(new InputFile(shot.path), {
+        caption: shot.scope === 'window'
+          ? '📸 opencode TUI window'
+          : '📸 full display (could not find the TUI window)',
+      });
+    } catch (err) {
+      await ctx.reply(`Could not send the screenshot: ${(err as Error).message}`);
+    } finally {
+      discard(shot.path);
+    }
+  });
 }

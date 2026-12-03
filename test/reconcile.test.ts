@@ -3,8 +3,10 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.TELEGRAM_ALLOWED_CHAT_IDS = '111';
 
-const { Relay, pendingPermissions, CALLBACK_DATA_LIMIT } = await import('../src/relay.ts');
-const { opencode, internalSessions } = await import('../src/opencode.ts');
+const { Relay } = await import('../src/relay.ts');
+const { pendingPermissions } = await import('../src/session_management/pending_interactions.ts');
+const { CALLBACK_DATA_LIMIT } = await import('../src/agent_config/callback_tokens.ts');
+const { opencode, internalSessions } = await import('../src/opencode_config/opencode.ts');
 
 interface Sent {
   chatId: number | string;

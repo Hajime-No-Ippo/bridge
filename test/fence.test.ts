@@ -4,7 +4,7 @@ process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.TELEGRAM_ALLOWED_CHAT_IDS = '111';
 
 const { Relay } = await import('../src/relay');
-const { TG_LIMIT } = await import('../src/render');
+const { TG_LIMIT } = await import('../src/agent_behavior/render');
 
 let nextId = 1;
 const sendMessage = mock(() => Promise.resolve({ message_id: nextId++ }));
